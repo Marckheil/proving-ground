@@ -7,7 +7,7 @@ name = "proving-ground"
 version = "0.1.0"
 description = "A sandboxed environment where coding agents must verify their own work"
 requires-python = ">=3.12"
-dependencies = ["docker>=7"]
+dependencies = ["docker>=7", "mcp>=2.4,<3"]
 
 [project.optional-dependencies]
 dev = ["pytest", "pytest-xdist"]

@@ -12,7 +12,8 @@ import uuid
 from dataclasses import dataclass
 
 import docker
-from docker.errors import APIError, NotFound
+from docker.errors import DockerException, NotFound
+from requests import RequestException
 
 IMAGE = "proving-ground:latest"
 WORKDIR = "/workspace"
@@ -98,7 +99,7 @@ class Sandbox:
                 memswap_limit=f"{limits.memory_mb}m",  # equal to mem_limit: no swap
                 pids_limit=limits.pids,
             )
-        except (APIError, docker.errors.ImageNotFound) as e:
+        except (DockerException, RequestException) as e:
             raise SandboxError(f"could not start sandbox: {e}") from e
 
     def destroy(self) -> None:
@@ -111,24 +112,39 @@ class Sandbox:
             pass
         self._container = None
 
-    def run(self, command: str, timeout: float = 30) -> CommandResult:
-        """Run a shell command. Failures inside the command are returned, not raised.
+    def run(
+        self,
+        command: str | list[str],
+        timeout: float = 30,
+        max_output_bytes: int | None = None,
+    ) -> CommandResult:
+        """Run a command. Failures inside the command are returned, not raised.
+
+        A string goes through the shell. A list is run as is, so its arguments
+        need no quoting.
 
         Background processes may outlive a command that finishes normally (so an
         agent can start a server), but nothing survives a command that times out.
         """
+        try:
+            return self._run(command, timeout, max_output_bytes)
+        except (DockerException, RequestException) as e:
+            raise SandboxError(f"docker failed while running a command: {e}") from e
+
+    def _run(self, command, timeout, max_output_bytes) -> CommandResult:
         container = self._require_container()
+        argv = ["sh", "-c", command] if isinstance(command, str) else command
         ooms_before = self._oom_kills()
         api = self._client.api
         exec_id = api.exec_create(
             container.id,
             # `timeout` signals the whole process group, so children die too.
-            ["timeout", "--signal=KILL", str(timeout), "sh", "-c", command],
+            ["timeout", "--signal=KILL", str(timeout), *argv],
             workdir=WORKDIR,
             user=AGENT_USER,
         )["Id"]
 
-        output = _Output(self.limits.max_output_bytes)
+        output = _Output(max_output_bytes or self.limits.max_output_bytes)
         started = time.monotonic()
         reader = threading.Thread(
             target=output.read_from,

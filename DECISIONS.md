@@ -84,3 +84,74 @@ command.
 **Choice:** We removed each protection in turn and checked that a test failed.
 **Result:** 10 of 11 removals were caught. The miss is the loop that waits for Docker to
 record an exit code: we could not reproduce that race, so the loop is only defensive.
+
+## Stage 2: MCP tool server
+
+### 2.1 MCP instead of plain Python functions
+**Choice:** Tools live behind an MCP server, one server per sandbox.
+**Why:** The tools are independent of the agent. The harness connects in-process, and any
+MCP client can use the same server over stdio (`python -m pg.tools`). Kernel Agent can
+reuse it unchanged.
+**Cost:** An extra layer and a dependency. We use SDK version 2, whose API differs from
+most examples online (`FastMCP` is now `MCPServer`).
+
+### 2.2 A few specific tools plus one general one
+**Choice:** `read_file`, `write_file`, `run_tests`, `compile` and `submit`, with
+`run_command` for everything else.
+**Why:** Specific tools give structured results and are hard to misuse. `run_command`
+means the agent is never stuck because we failed to foresee a need.
+**Note:** Tools can be switched off per config, which experiment 2 needs.
+
+### 2.3 Every error has a type
+**Choice:** Errors return `error_type` and a message saying what to do next.
+**Why:** The message helps the model correct itself. The type lets our code count
+failures by category without parsing English. `environment_error` and `internal_error`
+mean the fault is ours, so those runs must not count against the agent.
+
+### 2.4 A failing command or test is a result, not an error
+**Why:** "The tests failed" means the tool worked. If that counted as a tool error, the
+"tool misuse" numbers would be meaningless.
+
+### 2.5 Unknown arguments are rejected
+**Choice:** We check argument names ourselves.
+**Why:** The SDK silently ignores names it does not know. An agent sending `timeout=5`
+instead of `timeout_seconds=5` would believe it had worked.
+
+### 2.6 One call at a time
+**Choice:** A lock around every tool call.
+**Why:** Models can request several tools at once, and the SDK really runs them in
+parallel. Two edits could race, and an OOM could be blamed on the wrong command, since
+detection compares a counter before and after (1.7).
+**Cost:** Parallel calls are no faster.
+
+### 2.7 Output is cut in the middle
+**Choice:** Show at most 10,000 characters of each output stream, keeping both ends.
+**Why:** Output costs tokens and is sent again on every later turn. Errors are usually at
+the start or the end.
+**Limit:** The sandbox keeps only the first 64 KB of a stream, so the real end of a very
+long output is lost before this step.
+
+### 2.8 Test results come from pytest's XML report
+**Why:** It is stable and machine-readable, unlike the terminal text. If there is no
+report (crash, timeout, `os._exit`), `all_passed` is always false. Missing evidence is
+never treated as success.
+**Limit:** The agent controls the sandbox and could fake a report. That is acceptable for
+a self-check, and it is why the final grader must not trust anything in this container.
+
+### 2.9 Paths are not restricted to the workspace
+**Why:** The container is the security boundary. The agent has a shell, so checking paths
+in `read_file` would look like security without adding any.
+
+### 2.10 Files are written through command arguments
+**Choice:** Content is sent as base64 in arguments of 96 KB.
+**Why:** The workspace is a tmpfs, which Docker's copy API cannot write to. Base64 avoids
+all quoting problems, and Linux caps one argument at 128 KB.
+**Cost:** Files are limited to 1 MB, which is plenty for these tasks.
+
+### 2.11 Bugs the tests found
+- `compile` passed `--` to gcc, which gcc rejects, so it never worked at first.
+- A container dying mid-run was labelled `internal_error`. Docker's exceptions are now
+  converted to `SandboxError` in one place and reported as `environment_error`.
+
+### 2.12 `submit` is not gated yet
+It records the summary and blocks further calls. The gate arrives in stage 4.
